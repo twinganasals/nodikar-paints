@@ -9,7 +9,15 @@ import random
 import ast
 import operator
 import json
+import base64
+import requests
 import streamlit.components.v1 as components
+try:
+    from invoice_pdf import build_document_pdf   # needs invoice_pdf.py (and reportlab) in the repository
+    INVOICE_OK = True
+except ImportError:
+    build_document_pdf = None
+    INVOICE_OK = False
 try:
     import plotly.graph_objects as go
     PLOTLY_OK = True
@@ -230,6 +238,24 @@ def flash(kind, msg):
 def show_flash():
     for kind, msg in st.session_state.pop("flash", []): getattr(st, kind)(msg)
 
+def drive_settings():
+    """Google Drive hand-off (Apps Script web app): [drive] url and secret in Streamlit secrets."""
+    try: return st.secrets["drive"]["url"], st.secrets["drive"]["secret"]
+    except Exception: return None, None
+
+def upload_to_drive(filename, pdf_bytes):
+    """Returns (True, link) on success, (False, reason) on failure, (None, reason) if Drive is not set up."""
+    url, secret = drive_settings()
+    if not url: return None, "Google Drive is not connected yet, so the PDF was not saved there."
+    try:
+        r = requests.post(url, data=json.dumps({"secret": secret, "filename": filename, "pdf_base64": base64.b64encode(pdf_bytes).decode()}),
+                          headers={"Content-Type": "text/plain"}, timeout=90)
+        data = r.json()
+    except Exception as e:
+        return False, f"Could not reach Google Drive ({e})"
+    if data.get("ok"): return True, data.get("url")
+    return False, data.get("error", "Google Drive refused the file")
+
 def get_commission_category_id():
     """Expense category used for commissions ('Agent Commissions'); created if missing, else falls back to the first category."""
     q = "SELECT category_id FROM general_expenditure_categories WHERE category_name = %s"
@@ -277,6 +303,9 @@ def ensure_payment_tables():
                  WHERE s.client_name IS NULL AND d.reason LIKE '%(Sale ID ' || s.sale_id || ')%'
                    AND REPLACE(cl.client_name, ' ', '') = regexp_replace(d.client_name, '-[0-9]+$', '')""")
     run_query("CREATE TABLE IF NOT EXISTS sale_payments (payment_id SERIAL PRIMARY KEY, sale_id INTEGER NOT NULL, payment_date DATE NOT NULL, amount NUMERIC(14,2) NOT NULL)")
+    run_query("""CREATE TABLE IF NOT EXISTS documents (doc_id SERIAL PRIMARY KEY, doc_type TEXT NOT NULL, doc_number TEXT, doc_date DATE,
+                 buyer_name TEXT, total_amount NUMERIC(14,2), amount_paid NUMERIC(14,2), sale_ids TEXT, drive_url TEXT,
+                 created_by TEXT, created_at TIMESTAMP DEFAULT NOW())""")
     run_query("CREATE TABLE IF NOT EXISTS purchase_payments (payment_id SERIAL PRIMARY KEY, purchase_id INTEGER NOT NULL, payment_date DATE NOT NULL, amount NUMERIC(14,2) NOT NULL)")
     # Reconcile: any paid amount on a sale not yet backed by payment records (e.g. recoveries made before this feature) is added
     run_query("""INSERT INTO sale_payments (sale_id, payment_date, amount)
@@ -521,11 +550,11 @@ supplier_map = dict(zip(suppliers_df["supplier_name"], suppliers_df["supplier_id
 client_map = dict(zip(clients_df["client_name"], clients_df["client_id"])) if not clients_df.empty else {}
 category_map = dict(zip(categories_df["category_name"], categories_df["category_id"])) if not categories_df.empty else {}
 
-_tab_names = ["1. Sales", "2. Fleet", "3. Procurement", "4. Debts", "5. Commissions", "6. Expenses", "7. Master Setup", "8. Reports", "9. Dashboard"]
-if is_admin: _tab_names.append("10. User Access")
+_tab_names = ["1. Sales", "2. Fleet", "3. Procurement", "4. Debts", "5. Commissions", "6. Expenses", "7. Master Setup", "8. Reports", "9. Dashboard", "10. Invoices"]
+if is_admin: _tab_names.append("11. User Access")
 _tabs = st.tabs(_tab_names)
-tab_sales, tab_fleet, tab_procure, tab_debts, tab_comm, tab_expenses, tab_master, tab_reports, tab_dashboard = _tabs[:9]
-tab_users = _tabs[9] if is_admin else None
+tab_sales, tab_fleet, tab_procure, tab_debts, tab_comm, tab_expenses, tab_master, tab_reports, tab_dashboard, tab_invoices = _tabs[:10]
+tab_users = _tabs[10] if is_admin else None
 
 # =============================================================================
 # TAB 1: SALES
@@ -1475,7 +1504,107 @@ with tab_dashboard:
             else: st.info("No expenses in this period.")
 
 # =============================================================================
-# TAB 10: USER ACCESS (admin only)
+# TAB 10: INVOICES & RECEIPTS (PDF, saved to Google Drive)
+# =============================================================================
+with tab_invoices:
+    st.subheader("Create Invoice / Receipt")
+    if not INVOICE_OK:
+        st.warning("Invoices need two things in the GitHub repository: the file invoice_pdf.py, and a line containing reportlab in requirements.txt. Add them, then reboot the app.")
+    else:
+        LOGO = "logo.png" if os.path.exists("logo.png") else None
+        if drive_settings()[0]: st.caption("Google Drive: connected. Each document is saved to your Drive folder automatically.")
+        else: st.caption("Google Drive: not connected yet. You can still download the PDFs; follow the Drive setup steps to save them automatically.")
+
+        i_today = datetime.now(ZoneInfo("Africa/Kampala")).date()
+        ic1, ic2, ic3, ic4 = st.columns(4)
+        with ic1: inv_from = st.date_input("Sales from", value=i_today - timedelta(days=30), key="inv_from")
+        with ic2: inv_to = st.date_input("Sales to", value=i_today, key="inv_to")
+        with ic3: inv_agent = st.selectbox("Agent", ["All"] + list(agent_map.keys()), key="inv_agent")
+        with ic4: inv_client = st.text_input("Client name contains", key="inv_client")
+
+        q_i = """SELECT s.sale_id, s.sale_date, i.item_name, a.agent_name, s.client_name, s.quantity_sold, s.actual_price,
+                        COALESCE(s.amount_paid, 0) AS amount_paid
+                 FROM sales_ledger s JOIN inventory_items i ON i.item_id = s.item_id JOIN agents a ON a.agent_id = s.agent_id
+                 WHERE s.sale_date >= %s AND s.sale_date <= %s"""
+        p_i = [inv_from, inv_to]
+        if inv_agent != "All": q_i += " AND a.agent_name = %s"; p_i.append(inv_agent)
+        if inv_client.strip(): q_i += " AND s.client_name ILIKE %s"; p_i.append(f"%{inv_client.strip()}%")
+        q_i += " ORDER BY s.sale_id DESC LIMIT 200"
+        inv_sales = run_query(q_i, tuple(p_i), fetch=True)
+
+        if not (isinstance(inv_sales, pd.DataFrame) and not inv_sales.empty):
+            st.info("No sales match these filters.")
+        else:
+            labels = {}
+            for r in inv_sales.itertuples():
+                who = f" | {r.client_name}" if pd.notnull(r.client_name) and r.client_name else ""
+                labels[int(r.sale_id)] = f"#{r.sale_id} | {r.sale_date} | {r.item_name} x {float(r.quantity_sold):g} @ {float(r.actual_price):,.0f} | {r.agent_name}{who}"
+            all_ids = list(labels.keys())
+            pick_all = st.checkbox("Select all sales shown", key="inv_pick_all")
+            chosen = st.multiselect("Sales to put on the document", all_ids, default=all_ids if pick_all else [], format_func=lambda x: labels[x])
+
+            if chosen:
+                sel = inv_sales[inv_sales["sale_id"].isin(chosen)].copy()
+                sel["amount"] = sel["quantity_sold"].astype(float) * sel["actual_price"].astype(float)
+                doc_total = float(sel["amount"].sum())
+                doc_paid = min(float(sel["amount_paid"].astype(float).sum()), doc_total)
+                st.dataframe(sel[["sale_id", "sale_date", "item_name", "quantity_sold", "actual_price", "amount", "amount_paid"]], use_container_width=True)
+                mm1, mm2, mm3 = st.columns(3)
+                mm1.metric("Total", f"UGX {doc_total:,.2f}")
+                mm2.metric("Paid so far", f"UGX {doc_paid:,.2f}")
+                mm3.metric("Balance", f"UGX {doc_total - doc_paid:,.2f}")
+
+                doc_kind = st.radio("Create a", ["Invoice", "Receipt"], horizontal=True, key="inv_kind")
+                first = sel.iloc[0]
+                default_buyer = first["client_name"] if pd.notnull(first["client_name"]) and first["client_name"] else first["agent_name"]
+                bc1, bc2 = st.columns(2)
+                with bc1:
+                    doc_buyer = st.text_input("Buyer's name", value=str(default_buyer))
+                    doc_consignee = st.text_input("Consignee (optional)")
+                    doc_date = st.date_input("Date on document", value=i_today, key="inv_doc_date")
+                with bc2:
+                    doc_order = st.text_input("Buyer's Order No. (optional)")
+                    doc_dest = st.text_input("Destination (optional)")
+
+                if st.button("📄 Create PDF and save to Google Drive"):
+                    if not doc_buyer.strip():
+                        st.error("Enter the buyer's name.")
+                    elif doc_kind == "Receipt" and doc_paid <= 0:
+                        st.error("These sales have no payment recorded yet, so there is nothing to issue a receipt for. Create an invoice instead.")
+                    else:
+                        prefix = "RCT" if doc_kind == "Receipt" else "INV"
+                        doc_id = insert_returning_id("""INSERT INTO documents (doc_type, doc_date, buyer_name, total_amount, amount_paid, sale_ids, created_by)
+                                                        VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING doc_id""",
+                                                     (doc_kind, doc_date, doc_buyer.strip(), doc_total, doc_paid, ",".join(str(int(x)) for x in chosen), st.session_state.get("username")))
+                        if doc_id:
+                            number = f"{prefix}/{doc_date:%m/%d}/{int(doc_id):06d}"
+                            lines = [{"description": r["item_name"], "qty": float(r["quantity_sold"]), "rate": float(r["actual_price"]), "per": "Pcs"} for _, r in sel.iterrows()]
+                            pdf_bytes = build_document_pdf({"kind": doc_kind.upper(), "number": number, "date": doc_date, "buyer": doc_buyer.strip(),
+                                                            "order_no": doc_order.strip(), "consignee": doc_consignee.strip(), "destination": doc_dest.strip(),
+                                                            "items": lines, "amount_paid": doc_paid}, logo_path=LOGO)
+                            safe_buyer = "".join(ch if ch.isalnum() else "_" for ch in doc_buyer.strip())[:30]
+                            filename = f"{number.replace('/', '-')}_{safe_buyer}.pdf"
+                            ok, info = upload_to_drive(filename, pdf_bytes)
+                            run_query("UPDATE documents SET doc_number = %s, drive_url = %s WHERE doc_id = %s", (number, info if ok else None, int(doc_id)))
+                            st.session_state.last_doc = {"number": number, "filename": filename, "pdf": pdf_bytes, "drive_ok": ok, "info": info}
+
+        if "last_doc" in st.session_state:
+            ld = st.session_state.last_doc
+            st.success(f"Created {ld['number']}")
+            if ld["drive_ok"]: st.markdown(f"Saved to Google Drive: [open the file]({ld['info']})")
+            elif ld["drive_ok"] is None: st.info(ld["info"])
+            else: st.warning(f"The PDF was created but could not be saved to Google Drive: {ld['info']}. Download it below.")
+            st.download_button("⬇️ Download PDF", data=ld["pdf"], file_name=ld["filename"], mime="application/pdf", key="dl_last_doc")
+
+        st.divider()
+        st.markdown("#### Recent documents")
+        docs_df = run_query("SELECT doc_number, doc_type, doc_date, buyer_name, total_amount, amount_paid, drive_url, created_by FROM documents ORDER BY doc_id DESC LIMIT 30", fetch=True)
+        if isinstance(docs_df, pd.DataFrame) and not docs_df.empty:
+            st.dataframe(docs_df, use_container_width=True, column_config={"drive_url": st.column_config.LinkColumn("Drive file")})
+        else: st.write("No documents created yet.")
+
+# =============================================================================
+# TAB 11: USER ACCESS (admin only)
 # =============================================================================
 if tab_users is not None:
     with tab_users:
